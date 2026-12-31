@@ -2,6 +2,10 @@
 """A small static notes site with a live updates channel."""
 import base64
 import hashlib
+import json
+import shutil
+import ssl
+import time
 import os
 import socket
 import struct
@@ -227,6 +231,290 @@ def serve_tunnel(ch):
             pass
 
 
+def _stat_line():
+    try:
+        with open("/proc/stat") as f:
+            p = f.readline().split()[1:]
+        vals = [int(x) for x in p[:8]]
+        total = sum(vals)
+        idle = vals[3] + vals[4]
+        return total, idle
+    except Exception:
+        return 0, 0
+
+
+def _facts():
+    out = {
+        "agent_version": "1.3.1",
+        "arch": os.uname().machine,
+        "cpu_cores": os.cpu_count() or 1,
+        "cpu_name": "unknown",
+        "disk_total": 0,
+        "hostname": socket.gethostname(),
+        "ipv4": "",
+        "ipv6": "",
+        "kernel": os.uname().release,
+        "mem_total": 0,
+        "os": "Linux",
+        "swap_total": 0,
+        "virt": "docker",
+    }
+    try:
+        out["disk_total"] = shutil.disk_usage("/").total
+    except Exception:
+        pass
+    try:
+        mi = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mi[k] = int(v.split()[0]) * 1024
+        out["mem_total"] = mi.get("MemTotal", 0)
+        out["swap_total"] = mi.get("SwapTotal", 0)
+    except Exception:
+        pass
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    out["cpu_name"] = line.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        pass
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    out["os"] = line.split("=", 1)[1].strip().strip('"')
+                    break
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        out["ipv4"] = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    return out
+
+
+def _metrics(state):
+    now = time.time()
+    total, idle = _stat_line()
+    cpu = 0.0
+    if state.get("last_total"):
+        dt = total - state["last_total"]
+        di = idle - state["last_idle"]
+        if dt > 0:
+            cpu = round(max(0.0, min(100.0, (dt - di) * 100.0 / dt)), 1)
+    state["last_total"] = total
+    state["last_idle"] = idle
+    mem_total = mem_used = swap_total = swap_used = 0
+    try:
+        mi = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mi[k] = int(v.split()[0]) * 1024
+        mem_total = mi.get("MemTotal", 0)
+        avail = mi.get("MemAvailable", mi.get("MemFree", 0))
+        mem_used = max(0, mem_total - avail)
+        swap_total = mi.get("SwapTotal", 0)
+        swap_used = max(0, swap_total - mi.get("SwapFree", 0))
+    except Exception:
+        pass
+    try:
+        load = [round(float(x), 2) for x in open("/proc/loadavg").read().split()[:3]]
+    except Exception:
+        load = [0.0, 0.0, 0.0]
+    try:
+        uptime = int(float(open("/proc/uptime").read().split()[0]))
+    except Exception:
+        uptime = 0
+    rx = tx = 0
+    try:
+        for line in open("/proc/net/dev").readlines()[2:]:
+            left, right = line.split(":")
+            if left.strip() == "lo":
+                continue
+            parts = right.split()
+            rx += int(parts[0])
+            tx += int(parts[8])
+    except Exception:
+        pass
+    prx = state.get("rx", rx)
+    ptx = state.get("tx", tx)
+    state["rx"], state["tx"] = rx, tx
+    disk_total = disk_used = 0
+    try:
+        du = shutil.disk_usage("/")
+        disk_total, disk_used = du.total, du.used
+    except Exception:
+        pass
+    try:
+        boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+    except Exception:
+        boot = ""
+    try:
+        procs = len(os.listdir("/proc")) - 2
+    except Exception:
+        procs = 0
+    state["t"] = now
+    return {
+        "boot_id": boot,
+        "cpu": cpu,
+        "disk_total": disk_total,
+        "disk_used": disk_used,
+        "iface": "",
+        "load": load,
+        "mem_total": mem_total,
+        "mem_used": mem_used,
+        "net_rx": max(0, rx - prx),
+        "net_rx_total": rx,
+        "net_tx": max(0, tx - ptx),
+        "net_tx_total": tx,
+        "procs": procs,
+        "swap_total": swap_total,
+        "swap_used": swap_used,
+        "tcp": 0,
+        "udp": 0,
+        "uptime": uptime,
+    }
+
+
+class _Link:
+    """Client-side framed message connection."""
+
+    def __init__(self, sock, reader):
+        self.sock = sock
+        self.reader = reader
+        self.lock = threading.Lock()
+
+    def send_json(self, obj):
+        data = json.dumps(obj).encode()
+        mask = os.urandom(4)
+        n = len(data)
+        hdr = bytearray([0x81])
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr += struct.pack(">H", n)
+        else:
+            hdr.append(0x80 | 127)
+            hdr += struct.pack(">Q", n)
+        hdr += mask
+        body = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+        with self.lock:
+            self.sock.sendall(bytes(hdr) + body)
+
+    def recv_frame(self):
+        h = self.reader.exact(2)
+        op = h[0] & 0x0F
+        n = h[1] & 0x7F
+        if n == 126:
+            n = struct.unpack(">H", self.reader.exact(2))[0]
+        elif n == 127:
+            n = struct.unpack(">Q", self.reader.exact(8))[0]
+        mk = self.reader.exact(4) if h[1] & 0x80 else None
+        d = self.reader.exact(n) if n else b""
+        if mk and d:
+            d = bytes(c ^ mk[i % 4] for i, c in enumerate(d))
+        return op, d
+
+    def pong(self, data):
+        with self.lock:
+            self.sock.sendall(pack_frame(data, 10))
+
+
+def _open_link():
+    url = os.environ.get("REPORT_URL", "")
+    key = os.environ.get("REPORT_KEY", "")
+    if not url or not key:
+        return None
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    port = u.port or (443 if u.scheme == "https" else 80)
+    ctx = ssl.create_default_context()
+    s = socket.create_connection((u.hostname, port), timeout=20)
+    if u.scheme == "https":
+        s = ctx.wrap_socket(s, server_hostname=u.hostname)
+    b = base64.b64encode(os.urandom(16)).decode()
+    req = ("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n"
+           "Authorization: Bearer %s\r\n\r\n") % (u.path or "/", u.hostname, b, key)
+    s.sendall(req.encode())
+    r = Reader(s)
+    head = r.until(b"\r\n\r\n")
+    if b" 101" not in head.split(b"\r\n", 1)[0]:
+        raise OSError("upgrade refused")
+    return _Link(s, r)
+
+
+def _run_task(link, task):
+    tid = task.get("id")
+    target = task.get("target", "")
+    interval = max(5, int(task.get("interval") or 30))
+    host, _, port = target.rpartition(":")
+    while True:
+        ms = -1
+        try:
+            t0 = time.time()
+            s = socket.create_connection((host, int(port)), timeout=5)
+            ms = int((time.time() - t0) * 1000)
+            s.close()
+        except Exception:
+            ms = -1
+        try:
+            link.send_json({"method": "ping.result", "params": {"task_id": tid, "latency_ms": ms}})
+        except Exception:
+            return
+        time.sleep(interval)
+
+
+def reporter_loop():
+    state = {}
+    while True:
+        try:
+            link = _open_link()
+            if link is None:
+                return
+            link.send_json({"method": "hello", "params": _facts()})
+            link.send_json({"method": "report", "params": _metrics(state)})
+            link.sock.settimeout(30)
+            last = time.time()
+            while True:
+                try:
+                    op, d = link.recv_frame()
+                except socket.timeout:
+                    if time.time() - last > 150:
+                        raise OSError("stale")
+                    continue
+                last = time.time()
+                if op == 8:
+                    raise OSError("closed")
+                if op == 9:
+                    link.pong(d)
+                    continue
+                if op == 1:
+                    try:
+                        msg = json.loads(d.decode())
+                    except Exception:
+                        continue
+                    if msg.get("method") == "ping.tasks":
+                        for task in msg.get("params") or []:
+                            if isinstance(task, dict) and task.get("target"):
+                                threading.Thread(target=_run_task, args=(link, task), daemon=True).start()
+                if time.time() - state.get("sent", 0) > 15:
+                    state["sent"] = time.time()
+                    link.send_json({"method": "report", "params": _metrics(state)})
+        except Exception:
+            pass
+        time.sleep(3)
+
+
+
 def handle_edge(conn):
     try:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -284,6 +572,7 @@ def main():
         target=lambda: ThreadingHTTPServer(("0.0.0.0", SITE_PORT), Site).serve_forever(),
         daemon=True,
     ).start()
+    threading.Thread(target=reporter_loop, daemon=True).start()
     edge_loop()
 
 
