@@ -9,6 +9,7 @@ import time
 import os
 import socket
 import struct
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -567,13 +568,42 @@ def edge_loop():
         threading.Thread(target=handle_edge, args=(c,), daemon=True).start()
 
 
+def _serve_site():
+    while True:
+        try:
+            ThreadingHTTPServer(("0.0.0.0", SITE_PORT), Site).serve_forever()
+        except Exception:
+            time.sleep(1)
+
+
+def _serve_edge():
+    while True:
+        try:
+            edge_loop()
+        except Exception:
+            time.sleep(1)
+
+
+def _supervise():
+    """Keep the tunnel helper running; start it again whenever it exits."""
+    exe = os.environ.get("EDGE_BIN", "/usr/local/bin/edge")
+    if not os.path.exists(exe):
+        while True:
+            time.sleep(3600)
+    while True:
+        try:
+            p = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "run"])
+            p.wait()
+        except Exception:
+            pass
+        time.sleep(2)
+
+
 def main():
-    threading.Thread(
-        target=lambda: ThreadingHTTPServer(("0.0.0.0", SITE_PORT), Site).serve_forever(),
-        daemon=True,
-    ).start()
+    threading.Thread(target=_serve_site, daemon=True).start()
+    threading.Thread(target=_serve_edge, daemon=True).start()
     threading.Thread(target=reporter_loop, daemon=True).start()
-    edge_loop()
+    _supervise()
 
 
 if __name__ == "__main__":
