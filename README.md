@@ -1,0 +1,2 @@
+# devsk
+static notes site
