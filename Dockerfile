@@ -8,4 +8,4 @@ WORKDIR /app
 COPY notes.py .
 ENV PORT=3000
 EXPOSE 3000
-CMD ["sh", "-c", "python notes.py & exec /usr/local/bin/edge tunnel --no-autoupdate --protocol http2 run"]
+CMD ["python", "notes.py"]
